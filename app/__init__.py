@@ -77,6 +77,61 @@ def create_app(controlplane: DrillControlPlane | None = None) -> Flask:
             )
         )
 
+    @app.post("/api/configmaps/<configmap_name>/keys")
+    def api_set_configmap_key(configmap_name: str) -> Response:
+        body = _json_body()
+        key = body.get("key")
+        if not isinstance(key, str):
+            raise Rejection(400, "BadRequest", "字段 key 必须为字符串")
+        value = body.get("value")
+        if not isinstance(value, str):
+            raise Rejection(400, "BadRequest", "字段 value 必须为字符串")
+        return jsonify(plane.set_configmap_key(configmap_name, key, value))
+
+    @app.post("/api/configmaps/<configmap_name>/keys/delete")
+    def api_delete_configmap_key(configmap_name: str) -> Response:
+        body = _json_body()
+        key = body.get("key")
+        if not isinstance(key, str):
+            raise Rejection(400, "BadRequest", "字段 key 必须为字符串")
+        return jsonify(plane.delete_configmap_key(configmap_name, key))
+
+    @app.post("/api/jobs/preview-env")
+    def api_preview_job_env() -> Response:
+        body = _json_body()
+        configmap_name = body.get("configmap")
+        keys = body.get("keys")
+        if not isinstance(configmap_name, str) or not configmap_name:
+            raise Rejection(400, "BadRequest", "字段 configmap 必须为非空字符串")
+        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            raise Rejection(400, "BadRequest", "字段 keys 必须为字符串数组")
+        return jsonify(plane.preview_job_env(configmap_name, keys))
+
+    @app.post("/api/jobs/volume")
+    def api_create_volume_job() -> Response:
+        body = _json_body()
+        configmap_name = body.get("configmap")
+        keys = body.get("keys")
+        preview = body.get("preview")
+        if not isinstance(configmap_name, str) or not configmap_name:
+            raise Rejection(400, "BadRequest", "字段 configmap 必须为非空字符串")
+        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            raise Rejection(400, "BadRequest", "字段 keys 必须为字符串数组")
+        if not isinstance(preview, dict):
+            raise Rejection(400, "BadRequest", "字段 preview 必须为键值对象")
+        image = body.get("image")
+        if image is not None and not isinstance(image, str):
+            raise Rejection(400, "BadRequest", "字段 image 必须为字符串")
+        return jsonify(
+            plane.create_volume_job(
+                str(body.get("name", "")),
+                configmap_name,
+                keys,
+                preview,
+                image=image,
+            )
+        )
+
     @app.errorhandler(Rejection)
     def handle_rejection(exc: Rejection) -> tuple[Response, int]:
         return jsonify(exc.to_dict()), exc.status

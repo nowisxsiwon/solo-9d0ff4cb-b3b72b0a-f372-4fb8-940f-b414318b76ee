@@ -144,6 +144,41 @@
       <p id="admission-result" class="admission-result" aria-live="polite"></p>
     </section>
 
+    <section class="panel configmap-editor" aria-labelledby="cm-editor-title">
+      <h2 id="cm-editor-title">ConfigMap 键值编辑</h2>
+      <p class="hint">
+        开跑前在此核对并修改环境变量来源；可改值、新增或删除键。已建作业保留各自的创建时快照，不受后续编辑影响。
+      </p>
+      <div id="cm-editor-root" class="cm-editor-root" aria-live="polite"></div>
+    </section>
+
+    <section class="panel job-builder" aria-labelledby="job-builder-title">
+      <h2 id="job-builder-title">新建带卷测试作业（先预览，再核对启动）</h2>
+      <form id="job-builder-form" class="job-builder-form" autocomplete="off">
+        <label>
+          作业名称
+          <input name="name" value="load-test-canary" pattern="[a-z0-9]([-a-z0-9]*[a-z0-9])?" maxlength="63" required>
+        </label>
+        <label>
+          ConfigMap
+          <select name="configmap" id="job-builder-configmap"></select>
+        </label>
+        <div class="key-picker" id="job-builder-keys" role="group" aria-label="选择需要的键"></div>
+        <div class="control-row">
+          <button type="button" id="job-preview-btn" class="btn">预览实际取值</button>
+        </div>
+        <div id="job-preview-box" class="env-preview" aria-live="polite">
+          <p class="empty-hint">尚未预览：选择 ConfigMap 和键后先预览，确认取值无误再启动。</p>
+        </div>
+        <div class="control-row">
+          <button type="submit" id="job-confirm-btn" class="btn btn-danger" disabled>
+            确认启动（按预览值创建）
+          </button>
+        </div>
+        <p id="job-builder-result" class="admission-result" aria-live="polite"></p>
+      </form>
+    </section>
+
     <section class="panel log" aria-labelledby="log-title">
       <h2 id="log-title">事件日志</h2>
       <ol id="event-log" class="event-log" reversed></ol>

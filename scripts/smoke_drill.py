@@ -62,6 +62,156 @@ def run() -> None:
         f"configmaps={state['counts']['configmaps']} jobs={state['counts']['jobs']}",
     )
 
+    # ---- 场景 0：ConfigMap 编辑 + 带卷作业环境变量预览/核对 ------------
+    # 0a. 演练页可修改 ConfigMap 的键值，也可删除键。
+    code, state = call(
+        "POST",
+        "/api/configmaps/app-config/keys",
+        {"key": "LOG_LEVEL", "value": "debug"},
+    )
+    cm = next(item for item in state["configmaps"] if item["name"] == "app-config")
+    check("可修改 ConfigMap 键值", code == 200 and cm["data"]["LOG_LEVEL"] == "debug")
+
+    code, state = call(
+        "POST",
+        "/api/configmaps/app-config/keys",
+        {"key": "REGION", "value": "cn-east-1"},
+    )
+    cm = next(item for item in state["configmaps"] if item["name"] == "app-config")
+    check("可新增 ConfigMap 键", code == 200 and cm["data"]["REGION"] == "cn-east-1")
+
+    code, state = call(
+        "POST",
+        "/api/configmaps/app-config/keys/delete",
+        {"key": "REGION"},
+    )
+    cm = next(item for item in state["configmaps"] if item["name"] == "app-config")
+    check("可删除 ConfigMap 键", code == 200 and "REGION" not in cm["data"])
+
+    # 0b. 预览实际取值，然后修改“选中键”，确认时必须被拒绝且不创建作业。
+    code, preview = call(
+        "POST",
+        "/api/jobs/preview-env",
+        {"configmap": "app-config", "keys": ["LOG_LEVEL", "DRAIN_MODE"]},
+    )
+    check(
+        "预览返回实际取值",
+        code == 200
+        and preview["values"]
+        == {"LOG_LEVEL": "debug", "DRAIN_MODE": "graceful"},
+        str(preview.get("values")),
+    )
+
+    code, _ = call(
+        "POST",
+        "/api/configmaps/app-config/keys",
+        {"key": "LOG_LEVEL", "value": "warn"},
+    )
+    check("预览后修改选中键", code == 200)
+    code, body = call(
+        "POST",
+        "/api/jobs/volume",
+        {
+            "name": "load-test-canary",
+            "configmap": "app-config",
+            "keys": preview["keys"],
+            "preview": preview["values"],
+        },
+    )
+    check(
+        "选中键值与预览不同：拒绝创建并要求重新核对",
+        code == 409 and body.get("reason") == "EnvPreviewStale",
+        body.get("message", ""),
+    )
+    _, state = call("GET", "/api/state")
+    check(
+        "本次未创建作业",
+        all(job["name"] != "load-test-canary" for job in state["jobs"]),
+    )
+
+    # 0c. 选中键被删除时，预览/确认都应失败。
+    code, body = call(
+        "POST",
+        "/api/jobs/preview-env",
+        {"configmap": "app-config", "keys": ["DRAIN_MODE"]},
+    )
+    check("删除前重新预览成功", code == 200)
+    code, _ = call(
+        "POST", "/api/configmaps/app-config/keys/delete", {"key": "DRAIN_MODE"}
+    )
+    check("删除选中键", code == 200)
+    code, body = call(
+        "POST",
+        "/api/jobs/preview-env",
+        {"configmap": "app-config", "keys": ["DRAIN_MODE"]},
+    )
+    check(
+        "选中键已删：预览提示重新核对（409）",
+        code == 409 and body.get("reason") == "ConfigMapKeyMissing",
+        body.get("message", ""),
+    )
+
+    # 0d. 只改“未选键”时，仍可用预览值启动；作业固化自己的快照。
+    # 恢复一个稳定的选中键用于后续作业。
+    call(
+        "POST",
+        "/api/configmaps/app-config/keys",
+        {"key": "DRAIN_MODE", "value": "graceful"},
+    )
+    code, preview = call(
+        "POST",
+        "/api/jobs/preview-env",
+        {"configmap": "app-config", "keys": ["LOG_LEVEL", "DRAIN_MODE"]},
+    )
+    check("重新预览成功", code == 200)
+    # FEATURE_PREVIEW 不在选中列表里：改它不影响本次启动。
+    code, _ = call(
+        "POST",
+        "/api/configmaps/app-config/keys",
+        {"key": "FEATURE_PREVIEW", "value": "off"},
+    )
+    check("修改未选中的键", code == 200)
+    code, state = call(
+        "POST",
+        "/api/jobs/volume",
+        {
+            "name": "load-test-canary",
+            "configmap": "app-config",
+            "keys": preview["keys"],
+            "preview": preview["values"],
+        },
+    )
+    check(
+        "只改未选键：按预览值成功创建带卷作业",
+        code == 200,
+        body.get("message", "") if code != 200 else "",
+    )
+    canary = next(
+        (job for job in state["jobs"] if job["name"] == "load-test-canary"), None
+    )
+    check(
+        "页面状态含作业实际采用的键值快照",
+        bool(canary and canary["env"])
+        and canary["env"]
+        == {"LOG_LEVEL": "warn", "DRAIN_MODE": "graceful"},
+        str(canary and canary["env"]),
+    )
+    check("新作业带卷清理终结器", bool(canary and canary["volume_cleanup_required"]))
+
+    # 0e. 作业创建后再改源配置，快照不变。
+    call(
+        "POST",
+        "/api/configmaps/app-config/keys",
+        {"key": "LOG_LEVEL", "value": "trace"},
+    )
+    _, state = call("GET", "/api/state")
+    canary = next(job for job in state["jobs"] if job["name"] == "load-test-canary")
+    check(
+        "创建后编辑源配置：作业快照仍为原值",
+        canary["env"]["LOG_LEVEL"] == "warn",
+        canary["env"]["LOG_LEVEL"],
+    )
+
     # ---- 场景 1：清退期间拒绝新建 -------------------------------------
     code, state = call("POST", "/api/teardown")
     check("开始清退", code == 200 and state["namespace"]["phase"] == "Terminating")
@@ -73,6 +223,26 @@ def run() -> None:
         and "test.example.com/volume-cleanup" in jobs["load-test-batch"]["finalizers"],
         jobs["load-test-batch"]["status_label"],
     )
+
+    # 0f. 清退先删 ConfigMap：尚未删除的作业上仍能查到原值。
+    check(
+        "清退删除 ConfigMap 后，作业上仍可查到原键值",
+        jobs["load-test-canary"]["env"]
+        == {"LOG_LEVEL": "warn", "DRAIN_MODE": "graceful"}
+        and jobs["load-test-canary"]["env_configmap"] == "app-config",
+        str(jobs["load-test-canary"]["env"]),
+    )
+    code, body = call(
+        "POST",
+        "/api/jobs/volume",
+        {
+            "name": "late-canary",
+            "configmap": "app-config",
+            "keys": ["LOG_LEVEL"],
+            "preview": {"LOG_LEVEL": "warn"},
+        },
+    )
+    check("清退期间拒绝新建带卷作业", code == 403)
 
     code, body = call("POST", "/api/resources", {"kind": "ConfigMap", "name": "late-config"})
     check("清退期间拒绝新建 ConfigMap", code == 403 and body.get("reason") == "NamespaceTerminating")
@@ -116,9 +286,23 @@ def run() -> None:
     check(
         "列举进行中仍能报告卷清理完成",
         code == 200
-        and state["jobs"][0]["volume_cleanup_reported"] is True
-        and state["jobs"][0]["status"] == "pending_verification",
+        and any(
+            job["name"] == "load-test-batch"
+            and job["volume_cleanup_reported"]
+            and job["status"] == "pending_verification"
+            for job in state["jobs"]
+        ),
         f"耗时 {cleanup_ms:.0f} ms",
+    )
+    # The canary Job created earlier also carries the volume finalizer.
+    code, state = call("POST", "/api/jobs/load-test-canary/volume-cleanup")
+    check(
+        "离线时可报告第二个带卷作业的卷清理",
+        code == 200
+        and any(
+            job["name"] == "load-test-canary" and job["volume_cleanup_reported"]
+            for job in state["jobs"]
+        ),
     )
 
     thread.join(timeout=15)
@@ -137,10 +321,18 @@ def run() -> None:
     check(
         "失联期间的列举未结束清退，作业仍待核",
         state["namespace"]["phase"] == "Terminating"
-        and state["counts"]["jobs"] == 1
-        and state["jobs"][0]["status"] == "pending_verification"
+        and state["counts"]["jobs"] == 2
+        and all(job["status"] == "pending_verification" for job in state["jobs"])
         and state["jobs_confirmation"]["confirmed"] is False,
         f"phase={state['namespace']['phase']} blockers={sorted(blocking_codes(state))}",
+    )
+    check(
+        "失联期间作业仍保留快照原值可查询",
+        all(
+            job["env"] is None
+            or job["env"] == {"LOG_LEVEL": "warn", "DRAIN_MODE": "graceful"}
+            for job in state["jobs"]
+        ),
     )
     check(
         "页面状态中“剩余资源”与阻塞原因可见",

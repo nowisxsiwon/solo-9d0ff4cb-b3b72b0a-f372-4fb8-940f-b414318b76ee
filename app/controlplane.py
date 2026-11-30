@@ -35,6 +35,8 @@ from datetime import datetime, timezone
 VOLUME_FINALIZER = "test.example.com/volume-cleanup"
 MAX_LIST_DELAY_MS = 15_000
 MAX_EVENTS = 500
+MAX_CONFIGMAP_KEYS = 64
+MAX_CONFIGMAP_VALUE_BYTES = 1_048_576
 DEFAULT_NAMESPACE = "drill-preview"
 _NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
@@ -136,6 +138,8 @@ class DrillControlPlane:
                 "deletion_requested_at": None,
                 "volume_cleanup_reported": False,
                 "volume_cleanup_reported_at": None,
+                "env": None,
+                "env_configmap": None,
             }
             for spec in DEFAULT_JOBS
         }
@@ -281,6 +285,11 @@ class DrillControlPlane:
             "volume_cleanup_reported_at": job["volume_cleanup_reported_at"],
             "status": status,
             "status_label": label,
+            # Snapshot of the ConfigMap keys the Job actually started with.
+            # It is copied at creation time and never follows later edits or
+            # the ConfigMap's deletion, so values stay queryable from the Job.
+            "env_configmap": job.get("env_configmap"),
+            "env": deepcopy(job["env"]) if job.get("env") else None,
         }
 
     def _confirmation_view_locked(self) -> dict:
@@ -422,6 +431,9 @@ class DrillControlPlane:
                     "name": cm["name"],
                     "created_at": cm["created_at"],
                     "keys": sorted(cm["data"]),
+                    # Full key/value view so the drill page can edit values and
+                    # build environment-variable previews.
+                    "data": deepcopy(cm["data"]),
                 }
                 for cm in sorted(self.configmaps.values(), key=lambda item: item["name"])
             ],
@@ -710,9 +722,302 @@ class DrillControlPlane:
                     "deletion_requested_at": None,
                     "volume_cleanup_reported": False,
                     "volume_cleanup_reported_at": None,
+                    "env": None,
+                    "env_configmap": None,
                 }
             self._touch_locked()
             self._event_locked(
                 actor, "resource.created", f"已新建 {kind}/{name}"
+            )
+            return self.state_locked()
+
+    # ------------------------------------------------------------------
+    # ConfigMap key editing
+    # ------------------------------------------------------------------
+    def _validate_key_locked(self, key: object) -> str:
+        if not isinstance(key, str) or not key or len(key) > 253:
+            raise Rejection(
+                400, "BadRequest", "ConfigMap 键名必须为非空字符串，最长 253 字符"
+            )
+        if key != key.strip():
+            raise Rejection(400, "BadRequest", "ConfigMap 键名不能包含首尾空白")
+        if "\n" in key or "\r" in key:
+            raise Rejection(400, "BadRequest", "ConfigMap 键名不能包含换行")
+        return key
+
+    def _validate_value_locked(self, value: object) -> str:
+        if not isinstance(value, str):
+            raise Rejection(400, "BadRequest", "ConfigMap 键值必须为字符串")
+        if len(value.encode("utf-8")) > MAX_CONFIGMAP_VALUE_BYTES:
+            raise Rejection(
+                400,
+                "BadRequest",
+                f"ConfigMap 键值不能超过 {MAX_CONFIGMAP_VALUE_BYTES} 字节（UTF-8）",
+            )
+        return value
+
+    def _get_configmap_locked(self, name: str) -> dict:
+        configmap = self.configmaps.get(name)
+        if configmap is None:
+            raise Rejection(404, "NotFound", f"ConfigMap {name} 不存在")
+        return configmap
+
+    def _admission_guard_locked(self, kind: str, name: str, actor: str) -> None:
+        if self.namespace["phase"] in ("Terminating", "Deleted"):
+            self._event_locked(
+                actor,
+                "admission.rejected",
+                f"拒绝新建 {kind}/{name}：命名空间正在清退",
+                level="error",
+            )
+            raise Rejection(
+                403,
+                "NamespaceTerminating",
+                f"命名空间 {self.namespace_name} 正在清退，准入已拒绝新建 {kind}/{name}",
+            )
+
+    def set_configmap_key(
+        self, configmap_name: str, key: str, value: str, actor: str = "operator"
+    ) -> dict:
+        """Create or update one ConfigMap key (drill-page edit)."""
+        key = self._validate_key_locked(key)
+        value = self._validate_value_locked(value)
+        with self._lock:
+            configmap = self._get_configmap_locked(configmap_name)
+            existed = key in configmap["data"]
+            if not existed and len(configmap["data"]) >= MAX_CONFIGMAP_KEYS:
+                raise Rejection(
+                    409,
+                    "ConfigMapFull",
+                    f"ConfigMap {configmap_name} 键数已达上限 {MAX_CONFIGMAP_KEYS}",
+                )
+            configmap["data"][key] = value
+            self._touch_locked()
+            self._event_locked(
+                actor,
+                "configmap.key.updated" if existed else "configmap.key.added",
+                f"ConfigMap {configmap_name} 的键 {key} "
+                + ("已更新" if existed else "已新增"),
+                level="info",
+            )
+            return self.state_locked()
+
+    def delete_configmap_key(
+        self, configmap_name: str, key: str, actor: str = "operator"
+    ) -> dict:
+        """Delete one ConfigMap key (drill-page edit).
+
+        Jobs that already snapshotted the key keep their own copy, so the
+        value remains queryable from them afterwards.
+        """
+        key = self._validate_key_locked(key)
+        with self._lock:
+            configmap = self._get_configmap_locked(configmap_name)
+            if key not in configmap["data"]:
+                raise Rejection(
+                    404, "NotFound", f"ConfigMap {configmap_name} 中不存在键 {key}"
+                )
+            del configmap["data"][key]
+            self._touch_locked()
+            retained = [
+                job["name"]
+                for job in self.jobs.values()
+                if job.get("env_configmap") == configmap_name
+                and job.get("env")
+                and key in job["env"]
+            ]
+            detail = (
+                f"；{len(retained)} 个作业（{'、'.join(sorted(retained))}）"
+                "仍保留创建时快照，可从作业卡片查询原值"
+                if retained
+                else ""
+            )
+            self._event_locked(
+                actor,
+                "configmap.key.deleted",
+                f"ConfigMap {configmap_name} 的键 {key} 已删除{detail}",
+                level="warn",
+            )
+            return self.state_locked()
+
+    def preview_job_env(
+        self, configmap_name: str, keys: list[str], actor: str = "operator"
+    ) -> dict:
+        """Resolve the concrete values a Job would mount from a ConfigMap.
+
+        The preview is only a read; no job is created here.  Every selected
+        key must currently exist, otherwise the operator is told to
+        re-check before starting anything.
+        """
+        if not isinstance(keys, list) or not keys:
+            raise Rejection(
+                400, "BadRequest", "keys 必须为非空数组，至少选择一个 ConfigMap 键"
+            )
+        normalized: list[str] = []
+        for key in keys:
+            normalized.append(self._validate_key_locked(key))
+        if len(set(normalized)) != len(normalized):
+            raise Rejection(400, "BadRequest", "keys 中存在重复键")
+        with self._lock:
+            configmap = self._get_configmap_locked(configmap_name)
+            missing = [key for key in normalized if key not in configmap["data"]]
+            if missing:
+                self._event_locked(
+                    actor,
+                    "job.env.preview.rejected",
+                    f"预览失败：ConfigMap {configmap_name} 缺少键 "
+                    + "、".join(missing),
+                    level="error",
+                )
+                raise Rejection(
+                    409,
+                    "ConfigMapKeyMissing",
+                    f"选中的键已删除或不存在，请重新核对后再预览："
+                    + "、".join(missing),
+                    extra={
+                        "configmap": configmap_name,
+                        "missing_keys": missing,
+                        "available_keys": sorted(configmap["data"]),
+                    },
+                )
+            values = {key: configmap["data"][key] for key in normalized}
+            self._event_locked(
+                actor,
+                "job.env.previewed",
+                f"已预览作业环境变量：ConfigMap {configmap_name} 的 "
+                f"{len(normalized)} 个键",
+            )
+            return {
+                "kind": "EnvPreview",
+                "configmap": configmap_name,
+                "keys": list(normalized),
+                "values": deepcopy(values),
+                "previewed_at": _iso(_utcnow()),
+            }
+
+    def create_volume_job(
+        self,
+        name: str,
+        configmap_name: str,
+        keys: list[str],
+        preview: dict,
+        *,
+        image: str | None = None,
+        actor: str = "operator",
+    ) -> dict:
+        """Create a volume-backed test Job with verified ConfigMap env vars.
+
+        ``preview`` is the exact key/value mapping the operator reviewed on
+        the drill page.  Creation is refused (and nothing is created) when:
+
+        * the namespace is already being torn down (admission 403);
+        * the ConfigMap or any selected key has gone missing;
+        * a selected key's live value differs from the preview.
+
+        Edits to *unselected* keys are irrelevant: the Job still starts with
+        the previewed values.
+        """
+        name = (name or "").strip()
+        if not name or len(name) > 63 or not _NAME_RE.match(name):
+            raise Rejection(
+                400,
+                "InvalidName",
+                "资源名必须为小写 DNS 标签（a-z0-9 和 -，最长 63 字符）",
+            )
+        if not isinstance(keys, list) or not keys:
+            raise Rejection(
+                400, "BadRequest", "keys 必须为非空数组，至少选择一个 ConfigMap 键"
+            )
+        keys = [self._validate_key_locked(key) for key in keys]
+        if len(set(keys)) != len(keys):
+            raise Rejection(400, "BadRequest", "keys 中存在重复键")
+        if not isinstance(preview, dict) or not preview:
+            raise Rejection(
+                400,
+                "BadRequest",
+                "preview 必须为非空对象，请先在演练页预览实际取值",
+            )
+        for key in keys:
+            if key not in preview:
+                raise Rejection(
+                    400,
+                    "BadRequest",
+                    f"preview 缺少选中键 {key} 的取值，请重新预览",
+                )
+        for key, value in preview.items():
+            self._validate_key_locked(key)
+            self._validate_value_locked(value)
+        if set(preview) != set(keys):
+            raise Rejection(
+                400,
+                "BadRequest",
+                "preview 的键集合必须与选中的 keys 完全一致，请重新预览",
+            )
+        with self._lock:
+            self._admission_guard_locked("Job", name, actor)
+            if name in self.jobs:
+                raise Rejection(409, "AlreadyExists", f"作业 {name} 已存在")
+            configmap = self._get_configmap_locked(configmap_name)
+
+            missing = [key for key in keys if key not in configmap["data"]]
+            changed = [
+                key
+                for key in keys
+                if key in configmap["data"]
+                and configmap["data"][key] != preview[key]
+            ]
+            if missing or changed:
+                details = []
+                if missing:
+                    details.append("已删除的键：" + "、".join(missing))
+                if changed:
+                    details.append(
+                        "取值与预览不一致的键：" + "、".join(changed)
+                    )
+                self._event_locked(
+                    actor,
+                    "job.create.rejected",
+                    f"拒绝创建作业 {name}：请重新核对 ConfigMap "
+                    f"{configmap_name}（{'；'.join(details)}），本次未创建作业",
+                    level="error",
+                )
+                raise Rejection(
+                    409,
+                    "EnvPreviewStale",
+                    "选中的 ConfigMap 键已删除或取值与预览不同，请重新核对后再启动；本次不创建作业",
+                    extra={
+                        "configmap": configmap_name,
+                        "missing_keys": missing,
+                        "changed_keys": changed,
+                        "current_values": {
+                            key: configmap["data"].get(key)
+                            for key in keys
+                            if key in configmap["data"]
+                        },
+                    },
+                )
+
+            # Snapshot: the Job keeps the values it actually started with.
+            # Later ConfigMap edits/deletion never mutate this copy, so the
+            # original values stay queryable from the Job itself.
+            env_snapshot = {key: configmap["data"][key] for key in keys}
+            self.jobs[name] = {
+                "name": name,
+                "image": image or "registry.local/test/loadgen:drill",
+                "finalizers": [VOLUME_FINALIZER],
+                "created_at": _iso(_utcnow()),
+                "deletion_requested_at": None,
+                "volume_cleanup_reported": False,
+                "volume_cleanup_reported_at": None,
+                "env": env_snapshot,
+                "env_configmap": configmap_name,
+            }
+            self._touch_locked()
+            self._event_locked(
+                actor,
+                "job.created",
+                f"已新建带卷作业 {name}（ConfigMap {configmap_name}，"
+                f"挂载 {len(keys)} 个环境变量键），实际取值已固化到作业快照",
+                level="success",
             )
             return self.state_locked()

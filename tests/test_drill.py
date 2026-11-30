@@ -305,5 +305,305 @@ class HttpApiTests(unittest.TestCase):
         self.assertFalse(state["jobs_confirmation"]["confirmed"])
 
 
+class ConfigMapEditingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.plane = DrillControlPlane(namespace="drill-preview")
+
+    def test_set_and_delete_configmap_keys(self) -> None:
+        state = self.plane.set_configmap_key("app-config", "NEW_KEY", "v1")
+        cm = next(item for item in state["configmaps"] if item["name"] == "app-config")
+        self.assertEqual(cm["data"]["NEW_KEY"], "v1")
+        self.assertIn("NEW_KEY", cm["keys"])
+
+        state = self.plane.set_configmap_key("app-config", "NEW_KEY", "v2")
+        cm = next(item for item in state["configmaps"] if item["name"] == "app-config")
+        self.assertEqual(cm["data"]["NEW_KEY"], "v2")
+
+        state = self.plane.delete_configmap_key("app-config", "NEW_KEY")
+        cm = next(item for item in state["configmaps"] if item["name"] == "app-config")
+        self.assertNotIn("NEW_KEY", cm["data"])
+
+    def test_configmap_key_errors(self) -> None:
+        with self.assertRaises(Rejection) as ctx:
+            self.plane.delete_configmap_key("app-config", "GHOST")
+        self.assertEqual(ctx.exception.status, 404)
+        with self.assertRaises(Rejection):
+            self.plane.set_configmap_key("ghost-cm", "K", "v")
+        with self.assertRaises(Rejection):
+            self.plane.set_configmap_key("app-config", " leading", "v")
+        with self.assertRaises(Rejection):
+            self.plane.set_configmap_key("app-config", "K", 123)  # type: ignore[arg-type]
+
+    def test_configmap_editing_rejected_during_teardown(self) -> None:
+        # During teardown the ConfigMap is deleted first, so editing is a 404;
+        # a freshly created ConfigMap cannot exist because admission is 403.
+        self.plane.start_teardown()
+        with self.assertRaises(Rejection) as ctx:
+            self.plane.set_configmap_key("app-config", "K", "v")
+        self.assertEqual(ctx.exception.status, 404)
+        with self.assertRaises(Rejection) as ctx:
+            self.plane.create_resource("ConfigMap", "late")
+        self.assertEqual(ctx.exception.status, 403)
+
+
+class VolumeJobEnvTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.plane = DrillControlPlane(namespace="drill-preview")
+
+    def _preview(self, keys):
+        return self.plane.preview_job_env("app-config", keys)
+
+    def test_preview_resolves_live_values(self) -> None:
+        preview = self._preview(["LOG_LEVEL", "DRAIN_MODE"])
+        self.assertEqual(
+            preview["values"],
+            {"LOG_LEVEL": "info", "DRAIN_MODE": "graceful"},
+        )
+
+    def test_preview_rejects_missing_key(self) -> None:
+        with self.assertRaises(Rejection) as ctx:
+            self._preview(["LOG_LEVEL", "GHOST"])
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(ctx.exception.reason, "ConfigMapKeyMissing")
+        self.assertEqual(ctx.exception.extra["missing_keys"], ["GHOST"])
+
+    def test_preview_rejects_empty_or_duplicate_keys(self) -> None:
+        with self.assertRaises(Rejection):
+            self.plane.preview_job_env("app-config", [])
+        with self.assertRaises(Rejection):
+            self.plane.preview_job_env("app-config", ["LOG_LEVEL", "LOG_LEVEL"])
+
+    def test_create_volume_job_stores_snapshot(self) -> None:
+        preview = self._preview(["LOG_LEVEL", "FEATURE_PREVIEW"])
+        state = self.plane.create_volume_job(
+            "load-test-canary",
+            "app-config",
+            preview["keys"],
+            preview["values"],
+        )
+        job = next(item for item in state["jobs"] if item["name"] == "load-test-canary")
+        self.assertIn(VOLUME_FINALIZER, job["finalizers"])
+        self.assertEqual(job["env_configmap"], "app-config")
+        self.assertEqual(
+            job["env"],
+            {"LOG_LEVEL": "info", "FEATURE_PREVIEW": "on"},
+        )
+
+    def test_selected_key_changed_blocks_creation(self) -> None:
+        preview = self._preview(["LOG_LEVEL"])
+        self.plane.set_configmap_key("app-config", "LOG_LEVEL", "debug")
+        with self.assertRaises(Rejection) as ctx:
+            self.plane.create_volume_job(
+                "load-test-canary", "app-config", preview["keys"], preview["values"]
+            )
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(ctx.exception.reason, "EnvPreviewStale")
+        self.assertEqual(ctx.exception.extra["changed_keys"], ["LOG_LEVEL"])
+        self.assertEqual(ctx.exception.extra["current_values"], {"LOG_LEVEL": "debug"})
+        self.assertNotIn("load-test-canary", self.plane.state()["jobs"])
+
+    def test_selected_key_deleted_blocks_creation(self) -> None:
+        preview = self._preview(["LOG_LEVEL"])
+        self.plane.delete_configmap_key("app-config", "LOG_LEVEL")
+        with self.assertRaises(Rejection) as ctx:
+            self.plane.create_volume_job(
+                "load-test-canary", "app-config", preview["keys"], preview["values"]
+            )
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(ctx.exception.extra["missing_keys"], ["LOG_LEVEL"])
+        self.assertNotIn("load-test-canary", self.plane.state()["jobs"])
+
+    def test_unselected_key_change_still_allows_previewed_values(self) -> None:
+        preview = self._preview(["LOG_LEVEL"])
+        # Only an unselected key changes; the previewed selected key is intact.
+        self.plane.set_configmap_key("app-config", "DRAIN_MODE", "immediate")
+        state = self.plane.create_volume_job(
+            "load-test-canary", "app-config", preview["keys"], preview["values"]
+        )
+        job = next(item for item in state["jobs"] if item["name"] == "load-test-canary")
+        self.assertEqual(job["env"], {"LOG_LEVEL": "info"})
+
+    def test_preview_payload_must_match_selected_keys(self) -> None:
+        preview = self._preview(["LOG_LEVEL"])
+        with self.assertRaises(Rejection):
+            self.plane.create_volume_job(
+                "load-test-canary",
+                "app-config",
+                ["LOG_LEVEL", "DRAIN_MODE"],
+                preview["values"],
+            )
+
+    def test_snapshot_survives_later_edits_and_configmap_deletion(self) -> None:
+        preview = self._preview(["LOG_LEVEL", "DRAIN_MODE"])
+        self.plane.create_volume_job(
+            "load-test-canary", "app-config", preview["keys"], preview["values"]
+        )
+        self.plane.set_configmap_key("app-config", "LOG_LEVEL", "debug")
+        self.plane.delete_configmap_key("app-config", "DRAIN_MODE")
+        job = next(
+            item
+            for item in self.plane.state()["jobs"]
+            if item["name"] == "load-test-canary"
+        )
+        self.assertEqual(
+            job["env"],
+            {"LOG_LEVEL": "info", "DRAIN_MODE": "graceful"},
+        )
+
+        # Teardown deletes the ConfigMap immediately; the Job still carries the
+        # original values while it waits for volume cleanup.
+        state = self.plane.start_teardown()
+        self.assertEqual(state["counts"]["configmaps"], 0)
+        job = next(
+            item
+            for item in state["jobs"]
+            if item["name"] == "load-test-canary"
+        )
+        self.assertEqual(
+            job["env"],
+            {"LOG_LEVEL": "info", "DRAIN_MODE": "graceful"},
+        )
+        self.assertEqual(job["status"], "terminating_awaiting_volume")
+
+        # Even after the Job is reported and removed, the same drill shows the
+        # snapshot remained available right up until deletion.
+        self.plane.report_volume_cleanup("load-test-batch")
+        self.plane.report_volume_cleanup("load-test-canary")
+        state = self.plane.state()
+        self.assertNotIn(
+            "load-test-canary", {job["name"] for job in state["jobs"]}
+        )
+
+    def test_volume_job_creation_refused_during_teardown(self) -> None:
+        preview = self._preview(["LOG_LEVEL"])
+        self.plane.start_teardown()
+        with self.assertRaises(Rejection) as ctx:
+            self.plane.create_volume_job(
+                "late-job", "app-config", preview["keys"], preview["values"]
+            )
+        self.assertEqual(ctx.exception.status, 403)
+
+
+class HttpApiVolumeJobTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.app = create_app(DrillControlPlane(namespace="drill-preview"))
+        self.client = self.app.test_client()
+
+    def test_configmap_key_endpoints_over_http(self) -> None:
+        res = self.client.post(
+            "/api/configmaps/app-config/keys",
+            json={"key": "NEW_KEY", "value": "v1"},
+        )
+        self.assertEqual(res.status_code, 200)
+        cm = next(
+            item for item in res.get_json()["configmaps"] if item["name"] == "app-config"
+        )
+        self.assertEqual(cm["data"]["NEW_KEY"], "v1")
+
+        res = self.client.post(
+            "/api/configmaps/app-config/keys/delete", json={"key": "NEW_KEY"}
+        )
+        self.assertEqual(res.status_code, 200)
+        cm = next(
+            item for item in res.get_json()["configmaps"] if item["name"] == "app-config"
+        )
+        self.assertNotIn("NEW_KEY", cm["data"])
+
+        self.assertEqual(
+            self.client.post(
+                "/api/configmaps/app-config/keys", json={"key": "K"}
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/configmaps/ghost/keys", json={"key": "K", "value": "v"}
+            ).status_code,
+            404,
+        )
+
+    def test_preview_and_confirm_flow_over_http(self) -> None:
+        res = self.client.post(
+            "/api/jobs/preview-env",
+            json={"configmap": "app-config", "keys": ["LOG_LEVEL"]},
+        )
+        self.assertEqual(res.status_code, 200)
+        preview = res.get_json()
+
+        # Stale preview after a selected-key edit is refused; nothing created.
+        self.client.post(
+            "/api/configmaps/app-config/keys",
+            json={"key": "LOG_LEVEL", "value": "debug"},
+        )
+        res = self.client.post(
+            "/api/jobs/volume",
+            json={
+                "name": "load-test-canary",
+                "configmap": "app-config",
+                "keys": preview["keys"],
+                "preview": preview["values"],
+            },
+        )
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(res.get_json()["reason"], "EnvPreviewStale")
+        state = self.client.get("/api/state").get_json()
+        self.assertNotIn("load-test-canary", {j["name"] for j in state["jobs"]})
+
+        # Re-preview, then confirm with the fresh values.
+        preview = self.client.post(
+            "/api/jobs/preview-env",
+            json={"configmap": "app-config", "keys": ["LOG_LEVEL"]},
+        ).get_json()
+        res = self.client.post(
+            "/api/jobs/volume",
+            json={
+                "name": "load-test-canary",
+                "configmap": "app-config",
+                "keys": preview["keys"],
+                "preview": preview["values"],
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        job = next(
+            item
+            for item in res.get_json()["jobs"]
+            if item["name"] == "load-test-canary"
+        )
+        self.assertEqual(job["env"], {"LOG_LEVEL": "debug"})
+
+    def test_missing_key_preview_returns_409_over_http(self) -> None:
+        res = self.client.post(
+            "/api/jobs/preview-env",
+            json={"configmap": "app-config", "keys": ["GHOST"]},
+        )
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(res.get_json()["reason"], "ConfigMapKeyMissing")
+
+    def test_snapshot_queryable_after_configmap_gone_over_http(self) -> None:
+        preview = self.client.post(
+            "/api/jobs/preview-env",
+            json={"configmap": "app-config", "keys": ["LOG_LEVEL", "DRAIN_MODE"]},
+        ).get_json()
+        self.client.post(
+            "/api/jobs/volume",
+            json={
+                "name": "load-test-canary",
+                "configmap": "app-config",
+                "keys": preview["keys"],
+                "preview": preview["values"],
+            },
+        )
+        state = self.client.post("/api/teardown").get_json()
+        self.assertEqual(state["counts"]["configmaps"], 0)
+        job = next(
+            item
+            for item in state["jobs"]
+            if item["name"] == "load-test-canary"
+        )
+        self.assertEqual(
+            job["env"], {"LOG_LEVEL": "info", "DRAIN_MODE": "graceful"}
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

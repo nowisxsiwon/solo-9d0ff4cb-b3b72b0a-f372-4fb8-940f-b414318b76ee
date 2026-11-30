@@ -29,6 +29,14 @@ const ui = {
   lastObservation: $("#last-observation"),
   admissionForm: $("#admission-form"),
   admissionResult: $("#admission-result"),
+  cmEditorRoot: $("#cm-editor-root"),
+  jobBuilderForm: $("#job-builder-form"),
+  jobBuilderConfigmap: $("#job-builder-configmap"),
+  jobBuilderKeys: $("#job-builder-keys"),
+  jobPreviewBtn: $("#job-preview-btn"),
+  jobPreviewBox: $("#job-preview-box"),
+  jobConfirmBtn: $("#job-confirm-btn"),
+  jobBuilderResult: $("#job-builder-result"),
   eventLog: $("#event-log"),
   toasts: $("#toast-region"),
 };
@@ -53,6 +61,15 @@ const state = {
   pollTimer: null,
   seq: 0,
   extensionBusy: false,
+  // Last reviewed env preview for the volume-job builder.  It is the exact
+  // payload sent back at confirm time; any drift on selected keys invalidates
+  // it server-side.
+  envPreview: null,
+  // Signatures of what the ConfigMap editor / key picker last rendered, so
+  // the 2s poll re-renders only on structural change and never wipes text the
+  // operator is currently typing.
+  cmEditorSig: "",
+  keyPickerSig: "",
 };
 
 /* -------------------------------------------------------------------------
@@ -109,6 +126,8 @@ function render(snapshot) {
   renderObservation(snapshot);
   renderEvents(snapshot.events);
   renderControls(snapshot);
+  renderConfigMapEditor(snapshot);
+  renderJobBuilder(snapshot);
 }
 
 function renderHeader(snapshot) {
@@ -284,6 +303,10 @@ function renderJob(job, snapshot) {
     li.appendChild(fin);
   }
 
+  if (job.env) {
+    li.appendChild(renderEnvSnapshot(job));
+  }
+
   if (job.volume_cleanup_required) {
     const actions = document.createElement("div");
     actions.className = "item-actions";
@@ -311,6 +334,406 @@ function emptyHint(text) {
   li.textContent = text;
   return li;
 }
+
+function renderEnvSnapshot(job) {
+  const box = document.createElement("div");
+  box.className = "env-snapshot";
+  const title = document.createElement("div");
+  title.className = "env-snapshot-title";
+  title.textContent = `实际采用的环境变量（创建时快照 · 源 ConfigMap：${job.env_configmap}）`;
+  box.appendChild(title);
+  const list = document.createElement("dl");
+  list.className = "env-list";
+  for (const key of Object.keys(job.env).sort()) {
+    const dt = document.createElement("dt");
+    dt.textContent = key;
+    const dd = document.createElement("dd");
+    dd.textContent = job.env[key];
+    list.append(dt, dd);
+  }
+  box.appendChild(list);
+  const note = document.createElement("p");
+  note.className = "env-snapshot-note";
+  note.textContent = "快照独立保存：之后编辑或删除源 ConfigMap，本作业仍可查到这些原值。";
+  box.appendChild(note);
+  return box;
+}
+
+/* -------------------------------------------------------------------------
+ * ConfigMap key editor
+ * ---------------------------------------------------------------------- */
+
+function cmEditorSignature(snapshot) {
+  return JSON.stringify(
+    (snapshot.configmaps || []).map((cm) => [cm.name, cm.keys])
+  );
+}
+
+function renderConfigMapEditor(snapshot) {
+  const sig = cmEditorSignature(snapshot);
+  // Rebuild only when ConfigMaps or their key sets change; polling must not
+  // wipe an in-progress edit in the text inputs.
+  if (sig === state.cmEditorSig) return;
+  state.cmEditorSig = sig;
+
+  ui.cmEditorRoot.textContent = "";
+  if (!snapshot.configmaps.length) {
+    const p = document.createElement("p");
+    p.className = "empty-hint";
+    p.textContent = "ConfigMap 已全部删除（清退中）。已建作业卡片仍保留其快照原值。";
+    ui.cmEditorRoot.appendChild(p);
+    return;
+  }
+
+  for (const cm of snapshot.configmaps) {
+    const card = document.createElement("article");
+    card.className = "cm-edit-card";
+    card.dataset.configmap = cm.name;
+    const head = document.createElement("header");
+    const h = document.createElement("h3");
+    h.textContent = cm.name;
+    head.appendChild(h);
+    card.appendChild(head);
+
+    const rows = document.createElement("div");
+    rows.className = "cm-rows";
+    for (const key of cm.keys) {
+      rows.appendChild(buildConfigMapRow(cm.name, key, cm.data[key]));
+    }
+    if (!cm.keys.length) {
+      const empty = document.createElement("p");
+      empty.className = "empty-hint";
+      empty.textContent = "该 ConfigMap 暂无键。";
+      rows.appendChild(empty);
+    }
+    card.appendChild(rows);
+
+    const addForm = document.createElement("form");
+    addForm.className = "cm-add-form";
+    addForm.dataset.configmap = cm.name;
+    const keyInput = document.createElement("input");
+    keyInput.name = "key";
+    keyInput.placeholder = "新键名";
+    keyInput.maxLength = 253;
+    const valInput = document.createElement("input");
+    valInput.name = "value";
+    valInput.placeholder = "键值";
+    const addBtn = document.createElement("button");
+    addBtn.type = "submit";
+    addBtn.className = "btn-mini";
+    addBtn.textContent = "新增/更新键";
+    addForm.append(keyInput, valInput, addBtn);
+    addForm.addEventListener("submit", (event) => addConfigMapKey(event, cm.name));
+    card.appendChild(addForm);
+
+    ui.cmEditorRoot.appendChild(card);
+  }
+}
+
+function buildConfigMapRow(configmap, key, value) {
+  const row = document.createElement("div");
+  row.className = "cm-row";
+  row.dataset.key = key;
+
+  const name = document.createElement("span");
+  name.className = "cm-key";
+  name.textContent = key;
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "cm-value";
+  input.value = value;
+  input.dataset.original = value;
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "btn-mini";
+  saveBtn.textContent = "保存";
+  saveBtn.addEventListener("click", () =>
+    saveConfigMapKey(configmap, key, input, saveBtn)
+  );
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "btn-mini btn-danger-mini";
+  delBtn.textContent = "删除键";
+  delBtn.addEventListener("click", () => deleteConfigMapKey(configmap, key, delBtn));
+
+  row.append(name, input, saveBtn, delBtn);
+  return row;
+}
+
+async function saveConfigMapKey(configmap, key, input, button) {
+  const value = input.value;
+  if (value === input.dataset.original) {
+    toast("键值未变化", "");
+    return;
+  }
+  button.disabled = true;
+  try {
+    const snapshot = await api(
+      `/api/configmaps/${encodeURIComponent(configmap)}/keys`,
+      { method: "POST", body: { key, value } }
+    );
+    render(snapshot);
+    toast(`已保存 ${configmap}/${key} 的新值`, "ok");
+  } catch (err) {
+    button.disabled = false;
+    toast(`保存失败：${err.message}`, "err");
+  }
+}
+
+async function deleteConfigMapKey(configmap, key, button) {
+  button.disabled = true;
+  try {
+    const snapshot = await api(
+      `/api/configmaps/${encodeURIComponent(configmap)}/keys/delete`,
+      { method: "POST", body: { key } }
+    );
+    render(snapshot);
+    toast(`已删除 ${configmap}/${key}；已建作业仍保留快照原值`, "ok");
+  } catch (err) {
+    button.disabled = false;
+    toast(`删除失败：${err.message}`, "err");
+  }
+}
+
+async function addConfigMapKey(event, configmap) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const key = form.elements.key.value.trim();
+  const value = form.elements.value.value;
+  if (!key) {
+    toast("请输入新键名", "err");
+    return;
+  }
+  try {
+    const snapshot = await api(
+      `/api/configmaps/${encodeURIComponent(configmap)}/keys`,
+      { method: "POST", body: { key, value } }
+    );
+    render(snapshot);
+    toast(`已写入 ${configmap}/${key}`, "ok");
+  } catch (err) {
+    toast(`写入失败：${err.message}`, "err");
+  }
+}
+
+/* -------------------------------------------------------------------------
+ * Volume-job builder: pick ConfigMap + keys, preview, confirm
+ * ---------------------------------------------------------------------- */
+
+function keyPickerSignature(snapshot) {
+  const cmName = ui.jobBuilderConfigmap.value;
+  const cm = (snapshot.configmaps || []).find((item) => item.name === cmName);
+  return JSON.stringify({ cmName, keys: cm ? cm.keys : [] });
+}
+
+function renderJobBuilder(snapshot) {
+  const configmaps = snapshot.configmaps || [];
+  const previousCm = ui.jobBuilderConfigmap.value;
+  const options = configmaps.map((cm) => cm.name);
+  const rendered = [...ui.jobBuilderConfigmap.options].map((o) => o.value);
+  if (JSON.stringify(options) !== JSON.stringify(rendered)) {
+    ui.jobBuilderConfigmap.textContent = "";
+    for (const name of options) {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      ui.jobBuilderConfigmap.appendChild(opt);
+    }
+  }
+  if (options.includes(previousCm)) {
+    ui.jobBuilderConfigmap.value = previousCm;
+  } else if (previousCm) {
+    // The selected ConfigMap disappeared (e.g. teardown deleted it).
+    invalidatePreview("所选 ConfigMap 已删除，请重新核对。");
+  }
+
+  const sig = keyPickerSignature(snapshot);
+  if (sig !== state.keyPickerSig) {
+    state.keyPickerSig = sig;
+    renderKeyPicker(snapshot);
+  }
+
+  // A preview is only usable while every selected key still exists and the
+  // previewed ConfigMap is still around.
+  if (state.envPreview) {
+    const cm = configmaps.find((item) => item.name === state.envPreview.configmap);
+    const stillValid =
+      cm &&
+      state.envPreview.keys.every(
+        (key) => Object.prototype.hasOwnProperty.call(cm.data, key)
+      );
+    if (!stillValid) {
+      invalidatePreview("预览中的键已删除，请重新核对后再预览。");
+    }
+  }
+}
+
+function renderKeyPicker(snapshot) {
+  const cmName = ui.jobBuilderConfigmap.value;
+  const cm = (snapshot.configmaps || []).find((item) => item.name === cmName);
+  const previous = new Set(
+    [...ui.jobBuilderKeys.querySelectorAll("input:checked")].map((i) => i.value)
+  );
+  ui.jobBuilderKeys.textContent = "";
+  if (!cm) {
+    const p = document.createElement("p");
+    p.className = "empty-hint";
+    p.textContent = "没有可选的 ConfigMap。";
+    ui.jobBuilderKeys.appendChild(p);
+    ui.jobConfirmBtn.disabled = true;
+    return;
+  }
+  if (!cm.keys.length) {
+    const p = document.createElement("p");
+    p.className = "empty-hint";
+    p.textContent = "该 ConfigMap 暂无键。";
+    ui.jobBuilderKeys.appendChild(p);
+    ui.jobConfirmBtn.disabled = true;
+    return;
+  }
+  for (const key of cm.keys) {
+    const label = document.createElement("label");
+    label.className = "key-option";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.name = "keys";
+    checkbox.value = key;
+    checkbox.checked = previous.has(key);
+    checkbox.addEventListener("change", () => invalidatePreview("选择的键已变化，请重新预览。"));
+    const text = document.createElement("span");
+    text.textContent = key;
+    label.append(checkbox, text);
+    ui.jobBuilderKeys.appendChild(label);
+  }
+  ui.jobConfirmBtn.disabled = !state.envPreview;
+}
+
+function invalidatePreview(message) {
+  if (state.envPreview) {
+    state.envPreview = null;
+    ui.jobConfirmBtn.disabled = true;
+    renderPreviewBox(null, message);
+  }
+}
+
+function selectedKeys() {
+  return [...ui.jobBuilderKeys.querySelectorAll("input:checked")].map((i) => i.value);
+}
+
+function renderPreviewBox(preview, notice) {
+  ui.jobPreviewBox.textContent = "";
+  if (!preview) {
+    const p = document.createElement("p");
+    p.className = "empty-hint";
+    p.textContent = notice || "尚未预览：选择 ConfigMap 和键后先预览，确认取值无误再启动。";
+    ui.jobPreviewBox.appendChild(p);
+    return;
+  }
+  const head = document.createElement("div");
+  head.className = "preview-head";
+  const b = document.createElement("b");
+  b.textContent = `预览取值（ConfigMap：${preview.configmap}）`;
+  const time = document.createElement("span");
+  time.className = "muted mono";
+  time.textContent = fmtTime(preview.previewed_at);
+  head.append(b, time);
+  ui.jobPreviewBox.appendChild(head);
+
+  const list = document.createElement("dl");
+  list.className = "env-list";
+  for (const key of preview.keys) {
+    const dt = document.createElement("dt");
+    dt.textContent = key;
+    const dd = document.createElement("dd");
+    dd.textContent = preview.values[key];
+    list.append(dt, dd);
+  }
+  ui.jobPreviewBox.appendChild(list);
+  if (notice) {
+    const p = document.createElement("p");
+    p.className = "preview-notice";
+    p.textContent = notice;
+    ui.jobPreviewBox.appendChild(p);
+  }
+}
+
+async function previewJobEnv() {
+  const configmap = ui.jobBuilderConfigmap.value;
+  const keys = selectedKeys();
+  ui.jobBuilderResult.textContent = "";
+  if (!configmap) {
+    toast("没有可选的 ConfigMap", "err");
+    return;
+  }
+  if (!keys.length) {
+    toast("请至少选择一个键", "err");
+    return;
+  }
+  ui.jobPreviewBtn.disabled = true;
+  try {
+    const preview = await api("/api/jobs/preview-env", {
+      method: "POST",
+      body: { configmap, keys },
+    });
+    state.envPreview = preview;
+    renderPreviewBox(preview);
+    ui.jobConfirmBtn.disabled = false;
+    toast("预览成功：请核对取值后再确认启动", "ok");
+  } catch (err) {
+    state.envPreview = null;
+    ui.jobConfirmBtn.disabled = true;
+    renderPreviewBox(null, `预览失败：${err.message}`);
+    toast(`预览失败：${err.message}`, "err");
+  } finally {
+    ui.jobPreviewBtn.disabled = false;
+  }
+}
+
+async function confirmVolumeJob(event) {
+  event.preventDefault();
+  const preview = state.envPreview;
+  if (!preview) {
+    toast("请先预览实际取值", "err");
+    return;
+  }
+  const form = ui.jobBuilderForm;
+  const body = {
+    name: form.elements.name.value,
+    configmap: preview.configmap,
+    keys: preview.keys,
+    preview: preview.values,
+  };
+  ui.jobConfirmBtn.disabled = true;
+  ui.jobBuilderResult.className = "admission-result";
+  ui.jobBuilderResult.textContent = "提交中…";
+  try {
+    const snapshot = await api("/api/jobs/volume", { method: "POST", body });
+    render(snapshot);
+    state.envPreview = null;
+    renderPreviewBox(null, "作业已创建。可在作业卡片查看它实际采用的键值快照。");
+    ui.jobBuilderResult.classList.add("ok");
+    ui.jobBuilderResult.textContent = `已创建带卷作业 ${body.name}，实际取值见作业卡片。`;
+    toast(`作业 ${body.name} 已按预览值创建`, "ok");
+  } catch (err) {
+    state.envPreview = null;
+    ui.jobConfirmBtn.disabled = true;
+    renderPreviewBox(
+      null,
+      `未创建作业：${err.message}。请重新核对并重新预览。`
+    );
+    ui.jobBuilderResult.classList.add("err");
+    ui.jobBuilderResult.textContent = `拒绝：${err.message}`;
+    toast(`未创建作业：${err.message}`, "err");
+    await refresh();
+  }
+}
+
+/* -------------------------------------------------------------------------
+ * Observation rendering
+ * ---------------------------------------------------------------------- */
 
 function renderObservation(snapshot) {
   const obs = snapshot.last_observation;
@@ -584,6 +1007,11 @@ ui.extensionToggle.addEventListener("click", toggleExtension);
 ui.listJobs.addEventListener("click", listJobs);
 ui.attemptDelete.addEventListener("click", attemptDelete);
 ui.admissionForm.addEventListener("submit", submitAdmission);
+ui.jobPreviewBtn.addEventListener("click", previewJobEnv);
+ui.jobBuilderForm.addEventListener("submit", confirmVolumeJob);
+ui.jobBuilderConfigmap.addEventListener("change", () =>
+  invalidatePreview("已切换 ConfigMap，请重新预览。")
+);
 
 refresh();
 state.pollTimer = setInterval(refresh, 2000);
